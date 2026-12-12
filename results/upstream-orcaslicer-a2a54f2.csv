@@ -1,0 +1,16 @@
+model,setting,tool_changes,model_g,prime_tower_g,total_g,est_time
+accordion (issue #18303),0.8 stock,146,1.51,8.02,9.49,51m 37s
+accordion (issue #18303),0 stock,78,1.41,5.86,7.26,39m 30s
+accordion (issue #18303),0.8 patched,78,1.29,5.86,7.15,38m 25s
+banded_tower,0.8 stock,253,7.51,13.79,21.10,1h 32m 52s
+banded_tower,0 stock,10,5.36,5.39,10.69,54m 12s
+banded_tower,0.8 patched,10,5.36,5.39,10.69,54m 12s
+four_sided_box,0.8 stock,461,6.74,25.31,31.68,2h 37m 28s
+four_sided_box,0 stock,309,7.07,17.03,23.82,1h 52m 30s
+four_sided_box,0.8 patched,309,5.83,17.03,22.61,1h 49m 13s
+half_painted_tower,0.8 stock,93,5.03,5.02,9.97,51m 31s
+half_painted_tower,0 stock,1,4.23,2.09,6.30,38m 53s
+half_painted_tower,0.8 patched,1,4.23,2.09,6.30,38m 53s
+control_one_face,0.8 stock,154,5.38,8.15,13.40,56m 3s
+control_one_face,0 stock,154,6.39,8.15,14.39,57m 42s
+control_one_face,0.8 patched,154,5.38,8.15,13.40,56m 3s

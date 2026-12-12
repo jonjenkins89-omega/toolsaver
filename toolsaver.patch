@@ -1,0 +1,326 @@
+diff --git a/src/libslic3r/MultiMaterialSegmentation.cpp b/src/libslic3r/MultiMaterialSegmentation.cpp
+index acb08307..540f91d2 100644
+--- a/src/libslic3r/MultiMaterialSegmentation.cpp
++++ b/src/libslic3r/MultiMaterialSegmentation.cpp
+@@ -23,6 +23,8 @@
+ #include "libslic3r.h"
+ 
+ #include <numeric>
++#include <optional>
++#include <string>
+ #include <cmath>
+ #include <cstddef>
+ #include <list>
+@@ -1215,6 +1217,77 @@ static void cut_segmented_layers(const std::vector<ExPolygons>        &input_exp
+     BOOST_LOG_TRIVIAL(debug) << "Print object segmentation - cutting segmented layers in parallel - end";
+ }
+ 
++// cut_segmented_layers() leaves each painted colour a band along the outside and hands the rest of the island back to the
++// object's own filament. On an island whose outside does not show that filament anywhere, the interior then costs a tool
++// change of its own. Give the interior to the filament with the widest band on that island instead. Islands where the
++// object's filament shows (an unpainted band, an unpainted top or bottom, or paint in the same filament) are left as they are.
++static void reuse_visible_filament_for_interior(const std::vector<ExPolygons>              &input_expolygons,
++                                                std::vector<std::vector<ExPolygons>>       &segmented_regions,
++                                                const std::vector<std::vector<ExPolygons>> &top_and_bottom_layers,
++                                                const float                                 cut_width,
++                                                const float                                 interlocking_depth,
++                                                const InteriorFilamentReuse                &reuse,
++                                                const std::function<void()>                &throw_on_cancel_callback)
++{
++    // Less than this is noise, not visible colour.
++    const double min_visible_area = sqr(scale_(0.05));
++    tbb::parallel_for(tbb::blocked_range<size_t>(0, segmented_regions.size()), [&](const tbb::blocked_range<size_t> &range) {
++        for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx) {
++            throw_on_cancel_callback();
++            // The same width cut_segmented_layers() used on this layer.
++            const float region_cut_width = ((layer_idx % 2 == 0) && (interlocking_depth != 0.f)) ? interlocking_depth : cut_width;
++            std::vector<ExPolygons> &regions = segmented_regions[layer_idx];
++            if (region_cut_width <= 0.f || regions.size() <= reuse.default_state)
++                continue;
++            const auto overlap_area = [](const ExPolygons &a, const ExPolygon &island) {
++                double a_sum = 0.;
++                for (const ExPolygon &e : intersection_ex(a, island))
++                    a_sum += e.area();
++                return a_sum;
++            };
++            std::vector<ExPolygons> interiors(regions.size());
++            for (const ExPolygon &island : input_expolygons[layer_idx]) {
++                ExPolygons interior = offset_ex(island, -region_cut_width);
++                if (interior.empty())
++                    continue;
++                // Area of each colour on this island's outside: its band, plus its top or bottom surface.
++                std::vector<double> visible(regions.size(), 0.);
++                Polygons            painted;
++                for (size_t state = 1; state < regions.size(); ++state) {
++                    if (!regions[state].empty()) {
++                        visible[state] = overlap_area(regions[state], island);
++                        polygons_append(painted, to_polygons(regions[state]));
++                    }
++                    if (!top_and_bottom_layers.empty() && !top_and_bottom_layers[state][layer_idx].empty()) {
++                        visible[state] += overlap_area(top_and_bottom_layers[state][layer_idx], island);
++                        polygons_append(painted, to_polygons(top_and_bottom_layers[state][layer_idx]));
++                    }
++                }
++                // The object's filament shows where the band is left unpainted, on an unpainted top or bottom, or where
++                // it is itself the painted colour.
++                double unpainted = 0.;
++                // The opening drops the slivers the input preprocessing leaves along region borders.
++                for (const ExPolygon &e : opening_ex(diff_ex(diff_ex(ExPolygons{island}, interior), painted), float(scale_(0.05))))
++                    unpainted += e.area();
++                const bool unpainted_top = !top_and_bottom_layers.empty() && !top_and_bottom_layers[0][layer_idx].empty() &&
++                                           overlap_area(top_and_bottom_layers[0][layer_idx], island) > min_visible_area;
++                if (painted.empty() || unpainted > min_visible_area || unpainted_top || visible[reuse.default_state] > min_visible_area)
++                    continue;
++                size_t best = 0;
++                for (size_t state = 1; state < regions.size(); ++state)
++                    if (state < reuse.candidate.size() && reuse.candidate[state] && visible[state] > min_visible_area &&
++                        (best == 0 || visible[state] > visible[best]))
++                        best = state;
++                if (best != 0)
++                    append(interiors[best], std::move(interior));
++            }
++            for (size_t state = 1; state < regions.size(); ++state)
++                if (!interiors[state].empty())
++                    regions[state] = union_ex(regions[state], interiors[state]);
++        }
++    });
++}
++
+ static bool is_volume_sinking(const indexed_triangle_set &its, const Transform3d &trafo)
+ {
+     const Transform3f trafo_f = trafo.cast<float>();
+@@ -2434,7 +2507,8 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject
+                                                               const float                                                      segmentation_interlocking_depth,
+                                                               const bool                                                       segmentation_interlocking_beam,
+                                                               const IncludeTopAndBottomLayers                                  include_top_and_bottom_layers,
+-                                                              const std::function<void()>                                     &throw_on_cancel_callback)
++                                                              const std::function<void()>                                     &throw_on_cancel_callback,
++                                                              const InteriorFilamentReuse                                     *interior_reuse)
+ {
+     const size_t                          num_layers    = print_object.layers().size();
+     const ConstLayerPtrsAdaptor           layers = print_object.layers();
+@@ -2491,6 +2565,12 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject
+         throw_on_cancel_callback();
+     }
+ 
++    if (interior_reuse != nullptr && segmentation_max_width > 0.f && !segmentation_interlocking_beam) {
++        reuse_visible_filament_for_interior(input_expolygons, segmented_regions, top_and_bottom_layers, float(scale_(segmentation_max_width)),
++                                            float(scale_(segmentation_interlocking_depth)), *interior_reuse, throw_on_cancel_callback);
++        throw_on_cancel_callback();
++    }
++
+     std::vector<std::vector<ExPolygons>> segmented_regions_merged = merge_segmented_layers(input_expolygons, segmented_regions, std::move(top_and_bottom_layers), num_facets_states, throw_on_cancel_callback);
+     throw_on_cancel_callback();
+ 
+@@ -2518,7 +2598,32 @@ std::vector<std::vector<ExPolygons>> multi_material_segmentation_by_painting(con
+         return {mv.mmu_segmentation_facets, mv.is_mm_painted(), false};
+     };
+ 
+-    return segmentation_by_painting(print_object, extract_facets_info, num_facets_states, max_width, interlocking_depth, interlocking_beam, IncludeTopAndBottomLayers::Yes, throw_on_cancel_callback);
++    // Reusing a visible filament for the interior needs one object filament to compare against; objects whose parts use
++    // different filaments keep the interior as it is.
++    std::optional<InteriorFilamentReuse> interior_reuse;
++    if (print_object.config().mmu_segmented_region_interior_reuse.value) {
++        int  object_filament = -1;
++        bool single_filament = true;
++        for (const ModelVolume *mv : print_object.model_object()->volumes)
++            if (mv->is_model_part()) {
++                const int id    = std::max(1, mv->extruder_id()); // 0 means the default, filament 1.
++                single_filament = single_filament && (object_filament == -1 || object_filament == id);
++                object_filament = id;
++            }
++        if (single_filament && object_filament >= 1 && size_t(object_filament) < num_facets_states) {
++            const PrintConfig &config = print_object.print()->config();
++            const auto type = [&config](size_t idx) { return idx < config.filament_type.size() ? config.filament_type.get_at(idx) : std::string(); };
++            const auto flag = [](const ConfigOptionBools &opt, size_t idx) { return idx < opt.size() && opt.get_at(idx); };
++            InteriorFilamentReuse reuse{size_t(object_filament), std::vector<bool>(num_facets_states, false)};
++            for (size_t state = 1; state < num_facets_states; ++state)
++                reuse.candidate[state] = type(state - 1) == type(size_t(object_filament - 1)) && !flag(config.filament_soluble, state - 1) &&
++                                         !flag(config.filament_is_support, state - 1);
++            interior_reuse = std::move(reuse);
++        }
++    }
++
++    return segmentation_by_painting(print_object, extract_facets_info, num_facets_states, max_width, interlocking_depth, interlocking_beam,
++                                    IncludeTopAndBottomLayers::Yes, throw_on_cancel_callback, interior_reuse ? &*interior_reuse : nullptr);
+ }
+ 
+ // Returns fuzzy skin segmentation based on painting in fuzzy skin segmentation gizmo
+diff --git a/src/libslic3r/MultiMaterialSegmentation.hpp b/src/libslic3r/MultiMaterialSegmentation.hpp
+index b4980e37..84bd24df 100644
+--- a/src/libslic3r/MultiMaterialSegmentation.hpp
++++ b/src/libslic3r/MultiMaterialSegmentation.hpp
+@@ -47,6 +47,16 @@ struct ModelVolumeFacetsInfo {
+     const bool              replace_default_extruder;
+ };
+ 
++// With a segmented region max width set, the interior of a painted layer falls back to the object's filament. When that
++// filament shows nowhere on the island's outside, the interior is given to a filament that does show there instead, so the
++// layer needs no extra tool. Indexed by facet state; state 0 is the object's own filament.
++struct InteriorFilamentReuse {
++    // Facet state of the object's own filament (its 1-based filament id).
++    size_t            default_state;
++    // Facet states the interior may take: same material as the object's filament, not soluble, not support.
++    std::vector<bool> candidate;
++};
++
+ // Returns segmentation based on painting in segmentation gizmos.
+ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject                                               &print_object,
+                                                               const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
+@@ -55,7 +65,8 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject
+                                                               float                                                            segmentation_interlocking_depth,
+                                                               bool                                                             segmentation_interlocking_beam,
+                                                               IncludeTopAndBottomLayers                                        include_top_and_bottom_layers,
+-                                                              const std::function<void()>                                     &throw_on_cancel_callback);
++                                                              const std::function<void()>                                     &throw_on_cancel_callback,
++                                                              const InteriorFilamentReuse                                     *interior_reuse = nullptr);
+ 
+ // Returns multi-material segmentation based on painting in multi-material segmentation gizmo
+ std::vector<std::vector<ExPolygons>> multi_material_segmentation_by_painting(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback);
+diff --git a/src/libslic3r/Preset.cpp b/src/libslic3r/Preset.cpp
+index 8bdda22d..d1938bd6 100644
+--- a/src/libslic3r/Preset.cpp
++++ b/src/libslic3r/Preset.cpp
+@@ -1582,6 +1582,7 @@ static std::vector<std::string> s_Preset_print_options{
+     "hole_to_polyhole_max_edges",
+     "mmu_segmented_region_max_width",
+     "mmu_segmented_region_interlocking_depth",
++    "mmu_segmented_region_interior_reuse",
+     "small_area_infill_flow_compensation",
+     "small_area_infill_flow_compensation_model",
+     "enable_wrapping_detection",
+diff --git a/src/libslic3r/PrintConfig.cpp b/src/libslic3r/PrintConfig.cpp
+index d17bd1d3..2f05bf88 100644
+--- a/src/libslic3r/PrintConfig.cpp
++++ b/src/libslic3r/PrintConfig.cpp
+@@ -5487,6 +5487,16 @@ void PrintConfigDef::init_fff_params()
+     def->mode     = comAdvanced;
+     def->set_default_value(new ConfigOptionFloat(0.));
+ 
++    def           = this->add("mmu_segmented_region_interior_reuse", coBool);
++    def->label    = L("Fill interior with a visible filament");
++    def->tooltip  = L("With a maximum width of a segmented region set, the interior of a painted layer is printed with the "
++                      "object's filament, which costs a tool change on layers where that filament does not show. When enabled, "
++                      "such an interior is printed with a filament of the same type that already shows on the layer, so the "
++                      "painted outside stays the same and the layer needs fewer tool changes.");
++    def->category = L("Advanced");
++    def->mode     = comAdvanced;
++    def->set_default_value(new ConfigOptionBool(false));
++
+     def           = this->add("interlocking_beam", coBool);
+     def->label    = L("Use beam interlocking");
+     def->tooltip  = L("Generate interlocking beam structure at the locations where different filaments touch. This improves the adhesion between filaments, especially models printed in different materials.");
+diff --git a/src/libslic3r/PrintConfig.hpp b/src/libslic3r/PrintConfig.hpp
+index 0e14bdb1..ac8af6c3 100644
+--- a/src/libslic3r/PrintConfig.hpp
++++ b/src/libslic3r/PrintConfig.hpp
+@@ -1350,6 +1350,7 @@ PRINT_CONFIG_CLASS_DEFINE(
+     ((ConfigOptionFloat,               layer_height))
+     ((ConfigOptionFloat,               mmu_segmented_region_max_width))
+     ((ConfigOptionFloat,               mmu_segmented_region_interlocking_depth))
++    ((ConfigOptionBool,                mmu_segmented_region_interior_reuse))
+     ((ConfigOptionFloat,               raft_contact_distance))
+     ((ConfigOptionFloat,               raft_expansion))
+     ((ConfigOptionPercent,             raft_first_layer_density))
+diff --git a/src/libslic3r/PrintObject.cpp b/src/libslic3r/PrintObject.cpp
+index 02eacba5..d072ff8f 100644
+--- a/src/libslic3r/PrintObject.cpp
++++ b/src/libslic3r/PrintObject.cpp
+@@ -1575,6 +1575,7 @@ bool PrintObject::invalidate_state_by_config_options(
+                opt_key == "layer_height"
+             || opt_key == "mmu_segmented_region_max_width"
+             || opt_key == "mmu_segmented_region_interlocking_depth"
++            || opt_key == "mmu_segmented_region_interior_reuse"
+             || opt_key == "raft_layers"
+             || opt_key == "raft_contact_distance"
+             || opt_key == "slice_closing_radius"
+diff --git a/src/slic3r/GUI/Tab.cpp b/src/slic3r/GUI/Tab.cpp
+index 205e8c62..8bf7c627 100644
+--- a/src/slic3r/GUI/Tab.cpp
++++ b/src/slic3r/GUI/Tab.cpp
+@@ -3878,6 +3878,7 @@ void TabPrint::build()
+         optgroup->append_single_option_line("interface_shells", "multimaterial_settings_advanced#interface-shells");
+         optgroup->append_single_option_line("mmu_segmented_region_max_width", "multimaterial_settings_advanced#maximum-width-of-segmented-region");
+         optgroup->append_single_option_line("mmu_segmented_region_interlocking_depth", "multimaterial_settings_advanced#interlocking-depth-of-segmented-region");
++        optgroup->append_single_option_line("mmu_segmented_region_interior_reuse");
+         optgroup->append_single_option_line("interlocking_beam_width", "multimaterial_settings_advanced#interlocking-beam-width");
+         optgroup->append_single_option_line("interlocking_orientation", "multimaterial_settings_advanced#interlocking-direction");
+         optgroup->append_single_option_line("interlocking_beam_layer_count", "multimaterial_settings_advanced#interlocking-beam-layers");
+diff --git a/tests/fff_print/test_multimaterial_segmentation.cpp b/tests/fff_print/test_multimaterial_segmentation.cpp
+index 2636d4c4..ad0d4960 100644
+--- a/tests/fff_print/test_multimaterial_segmentation.cpp
++++ b/tests/fff_print/test_multimaterial_segmentation.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <cmath>
+ #include <cstddef>
++#include <set>
+ #include <string>
+ 
+ #include "libslic3r/BoundingBox.hpp"
+@@ -88,3 +89,65 @@ TEST_CASE("Painted top and bottom surfaces color their paint penetration layers"
+     CHECK(layers_with_filament(object, 2) == expected_top);
+     CHECK(layers_with_filament(object, 3) == expected_bottom);
+ }
++
++namespace {
++
++// Paints the side facets of `volume` with filament 2: all four sides, or only the two facing +X and +Y.
++void paint_sides(ModelVolume &volume, bool all_sides)
++{
++    const TriangleMesh &mesh = volume.mesh();
++    TriangleSelector    selector(mesh);
++    for (int i = 0; i < int(mesh.its.indices.size()); ++i) {
++        const Vec3f n = its_face_normal(mesh.its, i);
++        if (std::abs(n.z()) < 0.5f && (all_sides || n.x() > 0.5f || n.y() > 0.5f))
++            selector.set_facet(i, EnforcerBlockerType::Extruder2);
++    }
++    REQUIRE(volume.mmu_segmentation_facets.set(selector));
++}
++
++// Filaments of the non-empty regions of one layer.
++std::set<int> filaments_on_layer(const Layer &layer)
++{
++    std::set<int> filaments;
++    for (const LayerRegion *region : layer.regions())
++        if (!region->slices.empty())
++            filaments.insert(region->region().config().outer_wall_filament_id.value);
++    return filaments;
++}
++
++} // namespace
++
++TEST_CASE("The interior of a painted band takes a filament that shows on the layer", "[MultiMaterialSegmentation]")
++{
++    const bool        reuse     = GENERATE(false, true);
++    const bool        all_sides = GENERATE(true, false);
++    const std::string type2     = GENERATE("PLA", "TPU");
++    CAPTURE(reuse, all_sides, type2);
++
++    DynamicPrintConfig config = Test::multifilament_config(2, {
++        {"layer_height", "0.2"},
++        {"initial_layer_print_height", "0.2"},
++        {"mmu_segmented_region_max_width", "1"},
++        {"mmu_segmented_region_interior_reuse", reuse ? "1" : "0"},
++        {"filament_type", "PLA;" + type2},
++        {"gcode_comments", "1"},
++    });
++
++    Print print;
++    Model model;
++    Test::init_print({TriangleMesh(its_make_cube(20, 20, 4))}, print, model, config);
++    paint_sides(*model.objects.front()->volumes.front(), all_sides);
++    print.apply(model, config);
++
++    PrintObject &object = *print.get_object(0);
++    object.slice();
++    REQUIRE(object.layers().size() == 20);
++
++    // Mid-height layers lie outside the unpainted top and bottom shells, so filament 1 shows there only on unpainted sides.
++    const std::set<int> mid = filaments_on_layer(*object.get_layer(10));
++    // The interior moves only when all sides are filament 2 and filament 2 is the same material as the object's.
++    const bool moved = reuse && all_sides && type2 == "PLA";
++    CHECK(mid == (moved ? std::set<int>{2} : std::set<int>{1, 2}));
++    // The unpainted top surface takes the whole top layer for filament 1, with or without the option.
++    CHECK(filaments_on_layer(*object.get_layer(19)) == std::set<int>{1});
++}
