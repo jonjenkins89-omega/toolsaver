@@ -4,7 +4,7 @@ Fewer tool changes on painted multicolour prints, without changing how the outsi
 
 ToolSaver is a small patch to OrcaSlicer's multi-material painting code. It answers OrcaSlicer issue [#18303](https://github.com/OrcaSlicer/OrcaSlicer/issues/18303), "Unnecessary tool changes caused by internal color segmentation in painted multicolor models", reported on a Snapmaker U1.
 
-**Status: work in progress.** The patch works against upstream OrcaSlicer and is tested there (numbers below). A port to Snapmaker Orca, the slicer most U1 owners use, is under way, and a Windows build for U1 owners to try is coming. Nothing has been printed yet: every number here is slicer output.
+**Status: work in progress.** Two patches: `toolsaver.patch` for upstream OrcaSlicer and `toolsaver-snapmaker.patch` for Snapmaker Orca, the slicer most U1 owners use. Both are built and benchmarked on Windows (numbers below). A ready-to-run Windows build for U1 owners is coming. Nothing has been printed yet: every number here is slicer output.
 
 ## The problem
 
@@ -25,6 +25,40 @@ When it is on, for every layer and every separate piece (island) of that layer:
 3. The interior is merged into that filament's band, so it becomes one region and gets no new inner walls.
 
 With the option off, the code path is the old one. On all 10 control slices the G-code was identical to stock apart from the timestamp and the new option's line in the config dump.
+
+## Results (Snapmaker Orca, its own U1 settings)
+
+Snapmaker Orca at commit `5e55489` (main, 2026-12-01; its segmentation code is identical to the v2.4.2 release), built with and without `toolsaver-snapmaker.patch`. The projects keep their saved Snapmaker U1 settings and G-code templates unchanged; only the band width and the new option differ (`make_variants.py --native`). Totals and times are the slicer's own figures.
+
+| Model | Setting | Tool changes | Total g | Est. time |
+|---|---|---|---|---|
+| accordion (from the issue) | 0.8 stock | 147 | 11.89 | 56m 23s |
+| | 0 stock | 78 | 8.65 | 42m 15s |
+| | **0.8 ToolSaver** | **78** | **8.55** | **41m 15s** |
+| banded tower | 0.8 stock | 256 | 26.95 | 1h 46m 1s |
+| | 0 stock | 10 | 11.46 | 1h 9m 35s |
+| | **0.8 ToolSaver** | **10** | **11.34** | **1h 8m 56s** |
+| four-sided box | 0.8 stock | 461 | 34.39 | 2h 37m 22s |
+| | 0 stock | 308 | 25.13 | 1h 48m 17s |
+| | **0.8 ToolSaver** | **308** | **23.92** | **1h 45m 1s** |
+| half-painted tower | 0.8 stock | 93 | 10.96 | 53m 50s |
+| | 0 stock | 1 | 6.64 | 45m 16s |
+| | **0.8 ToolSaver** | **1** | 6.64 | 45m 16s |
+| control (one face painted) | 0.8 stock | 154 | 14.91 | 58m 43s |
+| | 0 stock | 154 | 15.90 | 1h 0m 32s |
+| | **0.8 ToolSaver** | 154 | 14.91 | 58m 43s |
+
+Same pattern as upstream: with ToolSaver, width 0.8 is never worse than either stock setting. On the bug report's file it saves 69 tool changes, 3.3 g and 15 minutes against width 0.8, and 0.1 g and 1 minute against width 0. As in upstream, the reporter's "width 0 is heavier and slower" did not reproduce for this file.
+
+Checks on the Snapmaker Orca port:
+- **Option off.** On 7 of the 10 stock slices the G-code is identical to the unpatched build (apart from the timestamp and the new option's config line). The other 3 differ only in the way unpatched Snapmaker Orca also differs from itself between two runs of the same file (same tool changes, grams within 0.02 g).
+- **Outside unchanged.** `exterior_check.py`: four-sided box and control 100% of outer wall and skin samples keep their filament; half-painted tower 0 changed; accordion 7 changed wall samples (the same stray specks as upstream, layers z 4.7 to 12.8), all 260 skin samples kept; banded tower 90 changed samples on two band-boundary layers, where two runs of unpatched Snapmaker Orca also differ from each other by 76 samples.
+- **Mixed filaments** (Snapmaker Orca's virtual filaments, numbered after the physical ones): never chosen for the interior, and any island where one shows is left as stock. `models/mixed_box_snapmaker.3mf` (one side painted with a 2+3 mix): with the option on, the G-code is identical to option off.
+- The Catch2 test is not ported: Snapmaker Orca's test suite has no segmentation test file. The port was checked by slicing instead.
+
+Same data as CSV: [`results/snapmaker-orca-5e55489.csv`](results/snapmaker-orca-5e55489.csv).
+
+To build: check out Snapmaker/OrcaSlicer `5e55489`, `git submodule update --init submodules/Profiles`, `git apply toolsaver-snapmaker.patch`, then `build_release_vs2022.bat`. Its CMake needs version 3.13 to 3.31 (Visual Studio 2022's bundled CMake 3.31 works), and Strawberry Perl's `c\bin` must not be on PATH (only `perl\bin`, which OpenSSL needs).
 
 ## Results (upstream OrcaSlicer)
 
