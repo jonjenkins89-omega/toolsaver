@@ -83,7 +83,8 @@ On Windows with the MSVC linker, the slicer at that commit also needs a separate
 - `bench/run_slices.sh <build dir> <tag> <3mf files>` slices them with the OrcaSlicer command line (written for the Linux container; paths under `/work`).
 - `bench/count_toolchanges.py <gcode files>` counts tool changes and grams.
 - `bench/exterior_check.py <baseline.gcode> <patched.gcode>` checks that outer walls and skins keep their filament.
-- `bench/make_models.py <accordion.3mf> <out dir>` rebuilds the synthetic models. It uses the accordion project only as a settings container and keeps none of its geometry, thumbnails, or names.
+- `bench/make_models.py <accordion.3mf> <out dir>` rebuilds the synthetic models. It uses the accordion project only as a settings container and keeps none of its geometry, thumbnails (replaced by blank grey images, which Snapmaker Orca needs), or names.
+- `bench/make_variants.py --native` changes only the two ToolSaver settings and keeps the project otherwise as saved; use it for Snapmaker Orca.
 
 ## Not handled yet
 

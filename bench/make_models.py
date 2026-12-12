@@ -1,6 +1,7 @@
 """Builds synthetic painted test models as 3MF projects, using the issue's accordion.3mf as the container
 (so they carry the reporter's Snapmaker U1 project settings). All geometry here is generated. Nothing of the
-reporter's model is kept: the thumbnails and plate preview data are dropped and the object is renamed.
+reporter's model is kept: the thumbnails are replaced by blank grey images of the same size (Snapmaker Orca's
+command line crashes when they are missing), the plate preview data is dropped, and the object is renamed.
 Get accordion.3mf from https://github.com/OrcaSlicer/OrcaSlicer/issues/18303 (it is not included here).
 
 usage: python -I make_models.py <template accordion.3mf> <out dir>
@@ -8,8 +9,10 @@ usage: python -I make_models.py <template accordion.3mf> <out dir>
 import math
 import os
 import re
+import struct
 import sys
 import zipfile
+import zlib
 
 # Paint codes for whole (unsplit) triangles, from TriangleSelector::serialize: state 1 "4", 2 "8", 3 "0C", 4 "1C".
 CODE = {0: None, 1: "4", 2: "8", 3: "0C", 4: "1C"}
@@ -96,6 +99,16 @@ def models():
     return out
 
 
+def blank_png(png):
+    """A plain light grey PNG the same size as `png`."""
+    w, h = struct.unpack(">II", png[16:24])
+    raw = b"".join(b"\x00" + b"\xdd\xdd\xdd" * w for _ in range(h))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
 def write(template, path, verts, tris):
     src = zipfile.ZipFile(template)
     obj_name = next(n for n in src.namelist() if n.startswith("3D/Objects/"))
@@ -119,14 +132,16 @@ def write(template, path, verts, tris):
     settings = re.sub(r'<assemble_item object_id="2" instance_id="0" transform="[^"]*"',
                       '<assemble_item object_id="2" instance_id="0" transform="1 0 0 0 1 0 0 0 1 135 135 0"', settings)
     settings = re.sub(r'<metadata key="source_[a-z_]+" value="[^"]*"/>\s*', "", settings)
-    # Drop the accordion's thumbnails and their references, and rename its object.
-    settings = re.sub(r'\s*<metadata key="(thumbnail_file|thumbnail_no_light_file|top_file|pick_file)" value="[^"]*"/>', "", settings)
+    # Blank the accordion's thumbnails and rename its object.
     old_stem = obj_name[len("3D/Objects/"):].split(".stl")[0]
     new_stem = os.path.splitext(os.path.basename(path))[0]
     new_obj = obj_name.replace(old_stem, new_stem)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as dst:
         for name in src.namelist():
-            if name.endswith(".png") or name == "Metadata/plate_1.json":
+            if name == "Metadata/plate_1.json":
+                continue
+            if name.endswith(".png"):
+                dst.writestr(name, blank_png(src.read(name)))
                 continue
             if name == obj_name:
                 data = "\n".join(lines)
@@ -135,9 +150,7 @@ def write(template, path, verts, tris):
             elif name == "Metadata/model_settings.config":
                 data = settings
             else:
-                data = src.read(name).decode("utf-8") if not name.endswith(".png") else None
-            if name == "_rels/.rels":
-                data = re.sub(r'\s*<Relationship Target="/Metadata/[^"]*\.png"[^>]*/>', "", data)
+                data = src.read(name).decode("utf-8")
             data = data.replace(old_stem, new_stem)
             dst.writestr(new_obj if name == obj_name else name, data)
 
